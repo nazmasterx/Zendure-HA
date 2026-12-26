@@ -60,11 +60,11 @@ class FakeSession:
         self.report = report
         self.posts: list[tuple[str, str]] = []
 
-    def post(self, url: str, data=None, headers=None, timeout=None) -> FakeResponse:
+    def post(self, url: str, data=None, headers=None, timeout=None, allow_redirects=True) -> FakeResponse:
         self.posts.append((url, data))
         return FakeResponse("{}")
 
-    def get(self, url: str, headers=None, timeout=None) -> FakeResponse:
+    def get(self, url: str, headers=None, timeout=None, allow_redirects=True) -> FakeResponse:
         return FakeResponse(json.dumps(self.report), delay=0.05)  # keep SENT observable between the post and the report
 
 
@@ -520,6 +520,218 @@ def test_the_individual_setpoint_set_in_ha_stays_out_of_the_device() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("report", [{"outputHomePower": 0, "gridInputPower": 400}, {"gridInputPower": 400, "outputHomePower": 0}])
+async def test_zero_setpoint_waits_for_the_whole_power_report(report: dict[str, int]) -> None:
+    d = make_device()
+    d.unload()
+    d.update_properties({"properties": {"outputHomePower": 500, "gridInputPower": 0}}, time.time())
+    d.set_state(DeviceState.SENT)
+    now = d.state_since + 1
+
+    # The target is 0 W. The report shows 400 W of charging after 500 W of discharge.
+    d.update_properties({"properties": report}, now)
+    assert d.power_actual == -400
+    assert d.state == DeviceState.SENT
+
+    # A delta still uses the last value of the other direction.
+    d.update_properties({"properties": {"gridInputPower": 0}}, now + 1)
+    assert d.power_actual == 0
+    assert d.state == DeviceState.ACTIVE
+
+
+@pytest.mark.parametrize("report", [{"gridState": 0, "outputHomePower": 0}, {"outputHomePower": 0, "gridState": 0}])
+async def test_grid_loss_in_the_same_report_prevents_confirmation(report: dict[str, int]) -> None:
+    d = make_device()
+    d.unload()
+    d.set_state(DeviceState.CONFIRM)
+    d.update_properties({"properties": report}, d.state_since + 1)
+    assert d.grid_state == 0
+    assert d.state == DeviceState.CONFIRM
+
+
+@pytest.mark.parametrize("direction", ["outputHomePower", "gridInputPower"])
+async def test_zensdk_stop_needs_both_measured_directions(monkeypatch, direction: str) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "1.2.3.4", ConnectionType.ZENSDK
+    d.update_properties({"properties": {"outputHomePower": 0, "gridInputPower": 0, direction: 500}}, time.time())
+    previous = d.power_actual
+    d.set_state(DeviceState.ACTIVE)
+    d.power(0, DistributionMode.MANUAL)
+    _, command = d.device_queue.get_nowait()
+    session = FakeSession({"properties": {direction: 0, "electricLevel": 55}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(command)
+    assert d.soc == 55
+    assert d.home_input == d.home_output == 0
+    assert d.state == DeviceState.SENT
+    assert d.power_actual == previous
+    assert not d.power_reached(time.time())
+
+    # Once the scheduler may try again, neither a delta nor a real 400 W charge proves a stop.
+    d.state_since = time.time() - d.POWER_MAX_TIME - 1
+    await d.cmd_zensdk(None)
+    assert d.state == DeviceState.SENT
+    session.report = {"properties": {"outputHomePower": 0, "gridInputPower": 400}}
+    await d.cmd_zensdk(None)
+    assert d.power_actual == -400
+    assert d.state == DeviceState.SENT
+
+    session.report = {"properties": {"outputHomePower": 0, "gridInputPower": 0}}
+    await d.cmd_zensdk(None)
+    assert d.state == DeviceState.ACTIVE
+    assert d.power_actual == 0
+
+
+@pytest.mark.parametrize("bad", [False, None, -1])
+async def test_invalid_zen_reading_cannot_stand_in_for_zero(bad) -> None:
+    d = make_device()
+    d.unload()
+    d.connection = ConnectionType.ZENSDK
+    d.update_properties({"properties": {"outputHomePower": 500, "gridInputPower": 0}}, time.time())
+    d.set_state(DeviceState.CONFIRM)
+    d.update_properties({"properties": {"outputHomePower": 0, "gridInputPower": bad}}, time.time())
+    assert d.state == DeviceState.CONFIRM
+    assert d.power_actual == 500
+    assert d.home_output == 0 and d.home_input == 0
+
+
+async def test_zensdk_poll_before_a_queued_command_cannot_confirm_it(monkeypatch) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "1.2.3.4", ConnectionType.ZENSDK
+    d.set_state(DeviceState.ACTIVE)
+
+    class PollSession(FakeSession):
+        def get(self, url: str, headers=None, timeout=None, allow_redirects=True) -> FakeResponse:
+            response = super().get(url, headers, timeout)
+            if not self.posts:  # The poll is in flight while the command is queued.
+                d.power(700, DistributionMode.MANUAL)
+            return response
+
+    session = PollSession({"properties": {"outputHomePower": 700, "gridInputPower": 0, "electricLevel": 55}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(None)
+    assert d.soc == 55
+    assert d.home_output == 700
+    assert d.state == DeviceState.SENT
+    assert d.power_actual == 0
+    assert not d.power_reached(time.time())
+    _, command = d.device_queue.get_nowait()
+    await d.cmd_zensdk(command)
+    assert d.state == DeviceState.ACTIVE
+    assert d.power_actual == 700
+
+
+@pytest.mark.parametrize("status", [307, 308, 403])
+async def test_rejected_zen_power_keeps_measuring_without_confirming(monkeypatch, status) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "1.2.3.4", ConnectionType.ZENSDK
+    d.set_state(DeviceState.ACTIVE)
+    d.power(700, DistributionMode.MANUAL)
+    _, command = d.device_queue.get_nowait()
+
+    class RejectedSession(FakeSession):
+        def post(self, url: str, data=None, headers=None, timeout=None, allow_redirects=True) -> FakeResponse:
+            response = super().post(url, data, headers, timeout)
+            self.redirects = allow_redirects
+            response.status = status
+            return response
+
+    session = RejectedSession({"properties": {"outputHomePower": 300, "gridInputPower": 0}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(command)
+    assert session.redirects is False
+    assert d.power_actual == 300
+    session.report = {"properties": {"outputHomePower": 700, "gridInputPower": 0}}
+    await d.cmd_zensdk(None)
+    assert d.power_actual == 700
+    assert d.state == DeviceState.SENT
+
+
+@pytest.mark.parametrize("reply", [
+    '{"success":false,"code":200,"sn":"AB3CD9"}',
+    '{"success":true,"code":403,"sn":"AB3CD9"}',
+    '{"success":true,"code":200,"sn":"another"}',
+    '{"success":1,"code":200,"sn":"AB3CD9"}',
+    '{"success":true,"code":200.0,"sn":"AB3CD9"}',
+    '{"success":true,"code":200}',
+    '{"success":true,"sn":"AB3CD9"}',
+    '{"code":200,"sn":"AB3CD9"}',
+    '{"success":false,"success":true,"code":200,"sn":"AB3CD9"}',
+    '{"success":true,"code":200,"sn":"AB3CD9","error":"rejected"}',
+    '{"success":true',
+    '',
+    '[]',
+    None,
+])
+async def test_zensdk_failed_write_reply_cannot_confirm_power(monkeypatch, reply) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "1.2.3.4", ConnectionType.ZENSDK
+    d.set_state(DeviceState.ACTIVE)
+    d.power(700, DistributionMode.MANUAL)
+    _, command = d.device_queue.get_nowait()
+
+    class Reply(FakeResponse):
+        async def text(self) -> str:
+            if self._body is None:
+                raise TimeoutError
+            return self._body
+
+    class Session(FakeSession):
+        def post(self, url: str, data=None, headers=None, timeout=None, allow_redirects=True) -> FakeResponse:
+            super().post(url, data, headers, timeout)
+            return Reply(reply if len(self.posts) == 1 else json.dumps({"success": True, "code": 200, "sn": d.sn, "messageId": 1}))
+
+    monkeypatch.setattr(zendure_module, "RETRY_S", 0)
+    session = Session({"properties": {"outputHomePower": 700, "gridInputPower": 0}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(command)
+    assert d.state == DeviceState.SENT
+    assert d.power_actual == 700  # keep measuring even if the reply was lost
+    await d.cmd_zensdk(None)
+    assert d.state == DeviceState.SENT
+    assert len(session.posts) == 1
+
+    d.power(0, DistributionMode.MANUAL)
+    session.report = {"properties": {"outputHomePower": 0, "gridInputPower": 0}}
+    _, command = d.device_queue.get_nowait()
+    await d.cmd_zensdk(command)
+    assert d.state == DeviceState.ACTIVE
+    assert d.power_actual == 0
+
+
+async def test_zen_power_superseded_while_reading_write_reply(monkeypatch) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "1.2.3.4", ConnectionType.ZENSDK
+    d.set_state(DeviceState.ACTIVE)
+    d.power(700, DistributionMode.MANUAL)
+    _, command = d.device_queue.get_nowait()
+
+    class Reply(FakeResponse):
+        async def text(self) -> str:
+            d.power_since = 0
+            d.power(900, DistributionMode.MANUAL)
+            return self._body
+
+    class Session(FakeSession):
+        def post(self, *args, **kwargs) -> FakeResponse:
+            response = super().post(*args, **kwargs)
+            return Reply("{}") if len(self.posts) == 1 else response
+
+    session = Session({"properties": {"outputHomePower": 900, "gridInputPower": 0}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(command)
+    assert d.state == DeviceState.SENT
+    assert d.home_output == 900 and d.power_setpoint == 900 and d.power_actual == 0
+    _, command = d.device_queue.get_nowait()
+    await d.cmd_zensdk(command)
+    assert d.state == DeviceState.ACTIVE and d.power_actual == 900
+
+
 def test_a_silent_streaming_device_goes_offline_within_three_minutes(monkeypatch) -> None:
     # Wi-Fi gone, BLE still connects but reports nothing: offline after STREAM_TIMEOUT; a quiet broker device keeps OFFLINE_TIMEOUT for its bursts
     async def scenario() -> None:
@@ -569,6 +781,113 @@ def test_an_empty_reply_is_no_sign_of_life(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+async def test_failed_zensdk_reports_do_not_refresh_telemetry(monkeypatch) -> None:
+    d = make_device(model="SF2400AC+")
+    d.unload()
+    d.ip = "192.0.2.1"
+    d.connection = ConnectionType.ZENSDK
+    d._msg_update = 123.0
+    d.power_actual = 500
+    report = {"properties": {"outputHomePower": 0, "gridInputPower": 0, "electricLevel": 55}}
+
+    class Session:
+        def get(self, *args, **kwargs):
+            response = FakeResponse(json.dumps(report))
+            response.status = 503
+            return response
+
+    async def pause(seconds):
+        pass
+
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: Session())
+    monkeypatch.setattr(zendure_module.asyncio, "sleep", pause)
+
+    for _ in range(zendure_module.OFFLINE_POLLS):
+        await d.cmd_zensdk(None)
+
+    assert d._msg_update == 123.0
+    assert d.power_actual == 500 and d.soc == 50.0
+    assert d.connection == ConnectionType.OFFLINE
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_zensdk_does_not_follow_a_redirect_to_a_report(monkeypatch, recover) -> None:
+    d = make_device(model="SF2400AC+")
+    d.unload()
+    d.ip, d.ble_name = "192.0.2.1", None
+    d.connection = ConnectionType.OFFLINE if recover else ConnectionType.ZENSDK
+    d._silent = zendure_module.OFFLINE_POLLS - 1
+    d._msg_update = 123.0
+    redirects = []
+
+    def get(url, *, allow_redirects=True, **kwargs):
+        redirects.append(allow_redirects)
+        # The redirect target can return plausible stored data for the same serial.
+        response = FakeResponse(json.dumps({"sn": d.sn, "properties": {"electricLevel": 94}}))
+        response.status = 200 if allow_redirects else 302
+        return response
+
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: SimpleNamespace(get=get))
+    if recover:
+        await d.cmd_recover()
+    else:
+        await d.cmd_zensdk(None)
+    assert redirects == [False]
+    assert d.connection == ConnectionType.OFFLINE and d.soc == 50.0 and d._msg_update == 123.0
+
+
+@pytest.mark.asyncio
+async def test_zensdk_recovery_waits_for_successful_report(monkeypatch) -> None:
+    d = make_device(model="SF2400AC+")
+    d.unload()
+    d.ip, d.ble_name = "192.0.2.1", None
+    d.connection = ConnectionType.OFFLINE
+    response = FakeResponse(json.dumps({"properties": {"electricLevel": 55}}))
+    session = SimpleNamespace(get=lambda *args, **kwargs: response)
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+
+    response.status = 503
+    await d.cmd_recover()
+    assert d.connection == ConnectionType.OFFLINE and d.soc == 50.0
+
+    response.status = 200
+    await d.cmd_recover()
+    assert d.connection == ConnectionType.ZENSDK and d.soc == 55
+
+
+@pytest.mark.parametrize("connection", [ConnectionType.LOCAL, ConnectionType.OFFLINE, ConnectionType.ZENSDK])
+async def test_zensdk_rejects_a_different_serial(monkeypatch, connection: ConnectionType) -> None:
+    # A stale address now answers for a second unit, even with the same serial suffix.
+    d = make_broker_device(0x3015)
+    d.unload()
+    d.ble_name = None
+    d.connection = connection
+    if connection == ConnectionType.ZENSDK:
+        d._silent = zendure_module.OFFLINE_POLLS - 1
+    elif connection == ConnectionType.LOCAL:
+        d.mqtt = FakeMqtt()
+    d.update_properties({"properties": {"outputHomePower": 500}}, 1.0)
+    d.set_state(DeviceState.SENT)
+    session = FakeSession({"sn": "XB3CD9", "properties": {"outputHomePower": 0, "gridInputPower": 0}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+
+    if connection == ConnectionType.OFFLINE:
+        await d.cmd_recover()
+    else:
+        await d.cmd_zensdk(None)
+    assert d.power_actual == 500 and d.state == DeviceState.SENT
+    assert d._msg_update == 1.0
+    assert d.connection == (ConnectionType.LOCAL if connection == ConnectionType.LOCAL else ConnectionType.OFFLINE)
+    assert session.posts == []
+
+    # Once the right unit answers, the normal recovery path works again.
+    session.report["sn"] = d.sn
+    await d.cmd_recover()
+    assert d.connection == ConnectionType.ZENSDK and d._msg_update > 1.0
+    assert d.power_actual == 0 and d.state == DeviceState.ACTIVE
+
+
 def test_a_device_that_only_answers_empty_goes_offline(monkeypatch) -> None:
     # on zenSDK, polled every 2 s with {} as the answer: the stream timeout takes it offline and the recovery does not bring it back
     async def scenario() -> None:
@@ -591,7 +910,7 @@ def test_a_device_goes_offline_after_five_failed_rounds_with_a_pause_between_the
     # the local API does not answer: four rounds each end in a pause that gives the device time to recover, the fifth takes it offline
     async def scenario() -> None:
         class Dead:
-            def get(self, url: str, headers=None, timeout=None):
+            def get(self, url: str, headers=None, timeout=None, allow_redirects=True):
                 raise OSError("no route")
 
         pauses = []
@@ -613,6 +932,34 @@ def test_a_device_goes_offline_after_five_failed_rounds_with_a_pause_between_the
     asyncio.run(scenario())
 
 
+async def test_mixed_zensdk_failures_count_towards_the_same_offline_threshold(monkeypatch) -> None:
+    d = make_device(model="SF2400AC+")
+    d.unload()
+    d.ip, d.ble_name = "192.0.2.1", None
+    d.connection = ConnectionType.ZENSDK
+    d._silent = zendure_module.OFFLINE_POLLS - 2
+    d._msg_update = 123.0
+    props = {"electricLevel": 55}
+    response = FakeResponse(json.dumps({"sn": d.sn, "properties": props}))
+    response.status = 503
+    session = SimpleNamespace(get=lambda *args, **kwargs: response)
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    monkeypatch.setattr(zendure_module, "RETRY_S", 0)
+
+    # An HTTP error from this unit, then a successful response from its neighbour.
+    await d.cmd_zensdk(None)
+    assert d.connection == ConnectionType.ZENSDK
+    assert d._silent == zendure_module.OFFLINE_POLLS - 1
+    response = FakeResponse(json.dumps({"sn": "XB3CD9", "properties": props}))
+    await d.cmd_zensdk(None)
+    assert d.connection == ConnectionType.OFFLINE
+    assert d._msg_update == 123.0 and d.soc == 50.0
+
+    response = FakeResponse(json.dumps({"sn": d.sn, "properties": props}))
+    await d.cmd_recover()
+    assert d.connection == ConnectionType.ZENSDK and d.soc == 55
+
+
 def make_broker_device(esp: int) -> ZendureSolarFlow:
     # a device with a driver that runs its own broker, so _to_own_broker has something to point at
     hass = fake_hass()
@@ -626,6 +973,97 @@ def make_broker_device(esp: int) -> ZendureSolarFlow:
     d.esp_version = esp
     d.mqtt = None
     return d
+
+
+@pytest.mark.parametrize("report", [
+    {},
+    {"properties": {}, "packData": []},
+    {"properties": {"getAll": 1}},
+    {"properties": ["getAll"]},
+    {"properties": {"heatState": None}},
+    {"packData": [{}]},
+    {"packData": [{"sn": "BO1X12345678"}]},
+    {"packData": [{"sn": "BO1X12345678", "socLevel": None}]},
+    {"packData": [None], "properties": {"electricLevel": 75}},
+])
+async def test_empty_zen_polls_release_a_device_still_reporting_over_mqtt(monkeypatch, report: dict) -> None:
+    d = make_broker_device(0x3015)
+    d.unload()
+    d.driver.devices[d.sn] = d
+    d.connection = ConnectionType.ZENSDK
+    d.on_invalidate = lambda: None
+    monkeypatch.setattr(ZendureBattery, "_registry", {})
+    client = FakeMqtt()
+    session = FakeSession(report)
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    monkeypatch.setattr(zendure_module, "RETRY_S", 0)
+
+    def broker_report() -> None:
+        d.driver._on_device_message(client, ConnectionType.LOCAL, "/gDa3tb/simdev/properties/report", "gDa3tb", "simdev", "properties/report", {"properties": {"electricLevel": 55}})
+
+    for _ in range(zendure_module.OFFLINE_POLLS):
+        broker_report()
+        assert d.connection == ConnectionType.ZENSDK
+        last_report = d._msg_update
+        await d.cmd_zensdk(None)
+        assert d._msg_update == last_report and d.soc == 55
+    assert d.connection == ConnectionType.OFFLINE
+    broker_report()
+    assert d.connection == ConnectionType.LOCAL and d.mqtt is client
+
+
+@pytest.mark.parametrize("key, attribute, value", [("gridState", "grid_state", 0), ("heatState", "heat_state", False)])
+async def test_real_zero_or_false_resets_the_zen_misses(monkeypatch, key: str, attribute: str, value: int | bool) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.connection = "192.0.2.1", ConnectionType.ZENSDK
+    d.grid_state, d.heat_state = 1, True
+    d._silent = zendure_module.OFFLINE_POLLS - 1
+    session = FakeSession({"properties": {"electricLevel": None, key: value}})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    monkeypatch.setattr(zendure_module, "RETRY_S", 0)
+    await d.cmd_zensdk(None)
+    assert getattr(d, attribute) == value and d.soc == 50
+    assert d._silent == 0
+    session.report = {}
+    await d.cmd_zensdk(None)
+    assert d.connection == ConnectionType.ZENSDK and d._silent == 1
+
+
+async def test_empty_zen_poll_cannot_move_a_device_to_the_own_broker(monkeypatch) -> None:
+    d = make_broker_device(0x3015)
+    d.unload()
+    d.connection = ConnectionType.LOCAL
+    session = FakeSession({})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_zensdk(None)
+    assert session.posts == [] and not d._own_broker_set
+    session.report = {"properties": {"electricLevel": 50}}
+    await d.cmd_zensdk(None)
+    assert len(session.posts) == 1 and d.connection == ConnectionType.ZENSDK
+
+
+async def test_zen_recovery_needs_its_own_report_and_resets_the_misses(monkeypatch) -> None:
+    d = make_device()
+    d.unload()
+    d.ip, d.ble_name = "192.0.2.1", None
+    d._silent = zendure_module.OFFLINE_POLLS - 1
+    d._msg_update = 123.0  # A broker report in the same clock tick must not count for HTTP.
+    monkeypatch.setattr(zendure_module, "time", SimpleNamespace(time=lambda: 123.0))
+    session = FakeSession({})
+    monkeypatch.setattr(zendure_module, "async_get_clientsession", lambda hass: session)
+    await d.cmd_recover()
+    assert d.connection == ConnectionType.OFFLINE
+
+    d.on_invalidate = lambda: None
+    serial = "BO1X12345678"
+    session.report = {"packData": [{"sn": serial, "socLevel": 0}]}
+    try:
+        await d.cmd_recover()
+        assert d.connection == ConnectionType.ZENSDK and d._silent == 0
+        assert d.batteries[serial].entities["soc"].state == 0
+    finally:
+        ZendureBattery._registry.pop(serial, None)
 
 
 def test_the_answer_to_a_read_by_name_is_handled_like_a_report() -> None:
